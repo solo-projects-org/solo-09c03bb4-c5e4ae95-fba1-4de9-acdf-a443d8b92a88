@@ -56,9 +56,63 @@
 | GET | `/deliveries` | 各日最近一次交付 |
 | GET | `/deliveries/{day}` | 某日最近一次交付元数据 |
 | GET | `/deliveries/{day}/csv` | 某日最近一次 CSV 内容 |
+| POST | `/depth-check` | 用指定交付号校核报送水深（同秒优先，否则相邻秒线性插值） |
 | GET | `/redeliveries` | 补交清单 |
 
 CSV 表头固定为 `gps_seconds,utc_timestamp,water_level`，同时保留原始秒数与换算时刻。
+
+## 水深校核（`POST /depth-check`）
+
+海测组用**当时拿到的验潮日档**核对报送水深。请求传入日档交付号列表、
+最大插值间隔（秒）、允许的水深误差，以及各测点的编号、GPS 秒、原水深、
+报送水深。日档水位以**海图基准面为零**，复算水深 = 原水深 − 潮位。
+
+### 取值与插值规则（`app/verification.py`，纯逻辑无 I/O）
+
+- **同秒优先**：先取与测点同 GPS 秒的水位；没有同秒读数时，取测点前后
+  最近的两个 GPS 秒水位做线性插值
+  `level = l0 + (l1-l0)·(g-g0)/(g1-g0)`。
+- **多档一致性**：所需秒在指定的多份交付中水位**完全一致**才可使用，
+  响应保留每个交付号；存在异值即判冲突，列出冲突交付号，**不跳过该秒**
+  改取更远读数。
+- **缺端/超限不可复算**：前（后）侧缺读数、任一端与测点间隔超过
+  `max_gap_seconds`，都只返回原因（`side_missing` / `no_neighbor` /
+  `gap_exceeded` / `conflict`），不返回复算值。
+- **超差判定**：按 `|复算水深 − 报送水深|` 与 `tolerance` 比较（边界含等于），
+  逐点返回 `within_tolerance`。
+- **钉版**：只读取请求列出的 `delivery_ids`。即使同一日档后来重交产生
+  新版本，旧交付号的 `delivery_items` 明细不变，校核结果可复现。
+- **不扫整天明细**：每个测点仅做同秒点查与前/后邻点查（`MAX/MIN` 各一次），
+  配合 `delivery_items(gps_seconds)` 单列索引；抽查短测线不逐条扫描整天数据。
+
+### 响应要点
+
+可核对的点给出 `method`（`exact`/`interpolated`）、`tide_level`、
+`recomputed_depth`、`abs_diff`、`within_tolerance`、`readings_used`
+（含每个读数的交付号、GPS 秒、水位与 `exact/before/after` 角色）及插值参数；
+无法核对的点只给 `reason_code`、`reason` 与冲突交付号。
+
+### 跨日校核请求示例
+
+完整可运行脚本见 [`examples/depth_check_walkthrough.sh`](examples/depth_check_walkthrough.sh)，
+覆盖**跨 UTC 日插值**、同秒核对、间隔超限、缺端点、异值冲突与重交钉版。
+手工请求（测点 1167395401 位于 2017-01-02 与 2017-01-03 两份日档之间）：
+
+```bash
+curl -X POST http://127.0.0.1:8000/depth-check \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "delivery_ids": [1, 2],
+    "max_gap_seconds": 50000,
+    "tolerance": 0.30,
+    "points": [
+      {"point_id": "CROSS-01", "gps_seconds": 1167395401,
+       "original_depth": 13.50, "reported_depth": 10.00}
+    ]
+  }'
+# 前端点水位 3.00、后端点 4.00，中点插值潮位 3.50；
+# 复算水深 = 13.50 − 3.50 = 10.00，与报送差 0，合格
+```
 
 ## 用 Docker Compose 启动
 
@@ -83,10 +137,15 @@ docker compose down -v       # 连数据卷一起删除
 - `examples/leap_table_iers_2016.json`：IERS 截至 2016 的 18 次正闰秒表
 - `examples/leap_table_corrected_2017.json`：把末次闰秒更正到 2017-06-30 的勘误表
 
+水深校核的完整示例见
+[`examples/depth_check_walkthrough.sh`](examples/depth_check_walkthrough.sh)
+（含跨日校核）。
+
 启动服务后直接运行：
 
 ```bash
 ./examples/api_walkthrough.sh
+./examples/depth_check_walkthrough.sh
 ```
 
 ### 跨闰秒取档（手工请求）
@@ -134,6 +193,8 @@ python -m venv .venv
 .venv/bin/python -m pytest -q
 ```
 
-测试共 36 个：闰秒换算/校验纯逻辑（含真实 IERS 数据与日界往返）、
+测试共 68 个：闰秒换算/校验纯逻辑（含真实 IERS 数据与日界往返）、
 跨闰秒取档、空表、无效表退回、读数增减与 UTC 时刻变化触发补交、
-仅水位变化不触发、换表只列受影响日且重取销项等端到端场景。
+仅水位变化不触发、换表只列受影响日且重取销项，以及水深校核的同秒取值、
+线性插值（含跨日）、异值冲突不跳秒、缺端/间隔超限、重交钉版、
+请求校验与索引点查等端到端场景。

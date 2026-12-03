@@ -42,6 +42,20 @@ class LeapTableIn(BaseModel):
     entries: list[dict]
 
 
+class VerifyPointIn(BaseModel):
+    point_id: str = Field(..., min_length=1, description="测点编号")
+    gps_seconds: int = Field(..., ge=0, description="测点 GPS 秒")
+    original_depth: float = Field(..., description="原水深（测深成果）")
+    reported_depth: float = Field(..., description="报送水深")
+
+
+class DepthCheckRequest(BaseModel):
+    delivery_ids: list[int] = Field(..., min_length=1, description="指定的日档交付号，只读取这些交付")
+    max_gap_seconds: int = Field(..., ge=1, description="允许的最大插值间隔（秒），任一端超限即不能复算")
+    tolerance: float = Field(..., ge=0, description="允许的水深误差，按复算与报送的绝对差判定")
+    points: list[VerifyPointIn] = Field(..., min_length=1)
+
+
 # ---- 健康检查 -------------------------------------------------------------
 
 @app.get("/health")
@@ -129,6 +143,59 @@ def get_latest_csv(day: str) -> str:
     if text is None:
         raise HTTPException(status_code=404, detail=f"{day} 尚无交付记录")
     return text
+
+
+# ---- 水深校核 -------------------------------------------------------------
+
+@app.post("/depth-check")
+def check_depths(payload: DepthCheckRequest) -> dict:
+    """用指定日档交付号核对报送水深：同秒优先，否则前后最近两秒线性插值。
+
+    只读取请求列出的交付号——即使同一日档后来重交产生新版本，也不会被采用。
+    无法核对的测点只给原因（冲突/缺端/间隔超限等），不返回复算值。
+    """
+    point_ids = [p.point_id for p in payload.points]
+    dupes = sorted({pid for pid in point_ids if point_ids.count(pid) > 1})
+    if dupes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"测点编号不得重复：{dupes}",
+        )
+    for p in payload.points:
+        if not math.isfinite(p.original_depth) or not math.isfinite(p.reported_depth):
+            raise HTTPException(status_code=400, detail="水深必须是有限数值")
+
+    requested = sorted(set(payload.delivery_ids))
+    existing = db.existing_delivery_ids(requested)
+    missing = [i for i in requested if i not in existing]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"以下日档交付号不存在：{missing}，请先交付后再校核",
+        )
+
+    results = db.verify_depths(
+        delivery_ids=requested,
+        max_gap_seconds=payload.max_gap_seconds,
+        tolerance=payload.tolerance,
+        points=[p.model_dump() for p in payload.points],
+    )
+    items = [r.to_dict() for r in results]
+    checked = [i for i in items if i["status"] == "ok"]
+    return {
+        "ok": True,
+        "delivery_ids_used": requested,
+        "max_gap_seconds": payload.max_gap_seconds,
+        "tolerance": payload.tolerance,
+        "point_count": len(items),
+        "checked_count": len(checked),
+        "uncheckable_count": len(items) - len(checked),
+        "within_tolerance_count": sum(1 for i in checked if i["within_tolerance"]),
+        "out_of_tolerance_count": sum(
+            1 for i in checked if not i["within_tolerance"]
+        ),
+        "results": items,
+    }
 
 
 # ---- 补交队列 -------------------------------------------------------------

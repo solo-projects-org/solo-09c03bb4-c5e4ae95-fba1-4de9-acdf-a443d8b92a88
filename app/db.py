@@ -16,6 +16,12 @@ from .leap_seconds import (
     segment_day_span,
     validate_entries,
 )
+from .verification import (
+    CheckPointInput,
+    CheckPointResult,
+    LevelReading,
+    verify_point,
+)
 
 
 def _now() -> str:
@@ -66,6 +72,10 @@ CREATE TABLE IF NOT EXISTS redelivery_queue (
     reason    TEXT NOT NULL,
     queued_at TEXT NOT NULL
 );
+
+-- 校核取数按 GPS 秒做点查/邻点查，单列索引保证抽查短测线时不扫整天明细
+CREATE INDEX IF NOT EXISTS idx_delivery_items_gps
+    ON delivery_items(gps_seconds);
 """
 
 
@@ -392,4 +402,94 @@ class Database:
             for r in self.conn.execute(
                 "SELECT day, reason, queued_at FROM redelivery_queue ORDER BY day"
             ).fetchall()
+        ]
+
+    # ---- 水深校核 -------------------------------------------------------
+
+    def existing_delivery_ids(self, delivery_ids: list[int]) -> set[int]:
+        """入参交付号中实际存在的集合；不存在的号由调用方拒绝。"""
+        if not delivery_ids:
+            return set()
+        placeholders = ",".join("?" for _ in delivery_ids)
+        rows = self.conn.execute(
+            f"SELECT id FROM deliveries WHERE id IN ({placeholders})",
+            delivery_ids,
+        ).fetchall()
+        return {r["id"] for r in rows}
+
+    def readings_at(
+        self, delivery_ids: list[int], gps_seconds: int
+    ) -> list[LevelReading]:
+        """指定交付集合中某 GPS 秒的全部读数（按交付号排序，输出稳定）。"""
+        placeholders = ",".join("?" for _ in delivery_ids)
+        rows = self.conn.execute(
+            f"SELECT delivery_id, gps_seconds, water_level FROM delivery_items "
+            f"WHERE delivery_id IN ({placeholders}) AND gps_seconds = ? "
+            f"ORDER BY delivery_id",
+            (*delivery_ids, gps_seconds),
+        ).fetchall()
+        return [
+            LevelReading(
+                delivery_id=r["delivery_id"],
+                gps_seconds=r["gps_seconds"],
+                water_level=r["water_level"],
+            )
+            for r in rows
+        ]
+
+    def nearest_before(
+        self, delivery_ids: list[int], gps_seconds: int
+    ) -> list[LevelReading]:
+        """严格早于该秒的最近一个 GPS 秒上，指定交付的全部读数。
+
+        先用索引点查出最大的 gps_seconds，再取该秒各行：只做两次点查，
+        不扫描任何一天的完整明细。
+        """
+        placeholders = ",".join("?" for _ in delivery_ids)
+        row = self.conn.execute(
+            f"SELECT MAX(gps_seconds) AS g FROM delivery_items "
+            f"WHERE delivery_id IN ({placeholders}) AND gps_seconds < ?",
+            (*delivery_ids, gps_seconds),
+        ).fetchone()
+        if row is None or row["g"] is None:
+            return []
+        return self.readings_at(delivery_ids, row["g"])
+
+    def nearest_after(
+        self, delivery_ids: list[int], gps_seconds: int
+    ) -> list[LevelReading]:
+        """严格晚于该秒的最近一个 GPS 秒上，指定交付的全部读数（点查）。"""
+        placeholders = ",".join("?" for _ in delivery_ids)
+        row = self.conn.execute(
+            f"SELECT MIN(gps_seconds) AS g FROM delivery_items "
+            f"WHERE delivery_id IN ({placeholders}) AND gps_seconds > ?",
+            (*delivery_ids, gps_seconds),
+        ).fetchone()
+        if row is None or row["g"] is None:
+            return []
+        return self.readings_at(delivery_ids, row["g"])
+
+    def verify_depths(
+        self,
+        delivery_ids: list[int],
+        max_gap_seconds: int,
+        tolerance: float,
+        points: list[dict],
+    ) -> list[CheckPointResult]:
+        """只读取指定交付号，逐点返回复算结论；即使日档后来重交也不串档。"""
+        ordered_ids = sorted(set(delivery_ids))
+        return [
+            verify_point(
+                CheckPointInput(
+                    point_id=p["point_id"],
+                    gps_seconds=p["gps_seconds"],
+                    original_depth=p["original_depth"],
+                    reported_depth=p["reported_depth"],
+                ),
+                delivery_ids=ordered_ids,
+                max_gap_seconds=max_gap_seconds,
+                tolerance=tolerance,
+                source=self,
+            )
+            for p in points
         ]
