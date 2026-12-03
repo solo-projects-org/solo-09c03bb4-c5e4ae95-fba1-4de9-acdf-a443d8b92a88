@@ -1,0 +1,16 @@
+services:
+  tide-archive:
+    build: .
+    image: tide-archive:latest
+    container_name: tide-archive
+    ports:
+      - "8000:8000"
+    environment:
+      TIDES_DB_PATH: /data/tides.db
+      TIDES_CSV_DIR: /data/csv
+    volumes:
+      - tide-data:/data
+    restart: unless-stopped
+
+volumes:
+  tide-data:
